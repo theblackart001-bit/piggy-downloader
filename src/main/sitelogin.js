@@ -83,9 +83,14 @@ const SITES = {
     partition: 'persist:piggy-xhs',
     // 로그인 전용 주소가 따로 없다 — 첫 화면을 열면 로그인 창이 뜬다.
     loginUrl: 'https://www.xiaohongshu.com/explore',
-    checkUrls: ['https://www.xiaohongshu.com'],
+    // ⚠️ 2026-12 부터 xiaohongshu.com 은 rednote.com(국제판)으로 302 넘긴다(실측) → 로그인 쿠키가
+    //    rednote.com 에 심긴다. xiaohongshu.com 만 보면 로그인을 마쳐도 영영 «로그인 전» 이라
+    //    창이 안 닫혔다(12/07 사용자 신고). 두 도메인 다 본다.
+    checkUrls: ['https://www.xiaohongshu.com', 'https://www.rednote.com'],
     cookieNames: ['web_session'],
     urlRe: /(^|\/\/)(www\.)?(xiaohongshu|rednote)\.com\/|xhslink\.com\//i,
+    // 로그인은 비밀번호 칸 없는 팝업(QR·휴대폰 코드)이라 «폼 없음 = 로그인 화면 아님» 판정이 늘 틀린다 → 안내 막대 안 띄움.
+    noBanner: true,
     win: { width: 1120, height: 840 },
   },
   // 🎬 도우인(抖音) — SB Downloader 벤치마킹(2026-09-23, 저자 동의).
@@ -250,7 +255,7 @@ function openLogin(key) {
               await win.loadURL(site.loginUrl, { userAgent: UA }).catch(() => {});
               return;
             }
-            if (!state.form && !state.bar) {
+            if (!state.form && !state.bar && !site.noBanner) {
               await win.webContents.executeJavaScript(bannerScript(site.formUrl || site.loginUrl, site.label)).catch(() => {});
             } else if (state.form && state.bar) {
               // 로그인 화면으로 돌아왔으면 막대는 치운다(폼을 가리지 않게).
@@ -291,7 +296,7 @@ function cookieFilePath(partition) {
 }
 
 /** 이 앱이 관리하는 도메인만 내보낸다(다른 사이트 쿠키는 애초에 없지만, 확실히 해 둔다). */
-const EXPORT_DOMAIN_RE = /(threads|instagram|facebook|cdninstagram|xiaohongshu|xhscdn|douyin)/i;
+const EXPORT_DOMAIN_RE = /(threads|instagram|facebook|cdninstagram|xiaohongshu|rednote|xhscdn|douyin)/i;
 
 /**
  * 세션 쿠키 → netscape cookies.txt.
@@ -313,6 +318,10 @@ async function exportCookieFile(key) {
     // 값에 탭·줄바꿈이 들어가면 파일 형식이 깨진다 → 그런 쿠키는 건너뛴다.
     if (/[\t\r\n]/.test(c.name) || /[\t\r\n]/.test(c.value)) continue;
     lines.push([domain, includeSub, c.path || '/', c.secure ? 'TRUE' : 'FALSE', expires, c.name, c.value].join('\t'));
+    // 샤오홍슈: 로그인 쿠키는 rednote.com 에 있는데 yt-dlp 는 xiaohongshu.com 주소로 받는다
+    //   (ytdlp.js canonicalRednoteUrl). 같은 쿠키를 xiaohongshu.com 몫으로도 한 줄 더 써 준다.
+    const twin = domain.replace(/rednote\.com$/i, 'xiaohongshu.com');
+    if (twin !== domain) lines.push([twin, includeSub, c.path || '/', c.secure ? 'TRUE' : 'FALSE', expires, c.name, c.value].join('\t'));
   }
   if (lines.length <= 2) return null;
 
