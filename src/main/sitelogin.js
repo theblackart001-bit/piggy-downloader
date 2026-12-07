@@ -83,11 +83,18 @@ const SITES = {
     partition: 'persist:piggy-xhs',
     // 로그인 전용 주소가 따로 없다 — 첫 화면을 열면 로그인 창이 뜬다.
     loginUrl: 'https://www.xiaohongshu.com/explore',
-    // ⚠️ 2026-12 부터 xiaohongshu.com 은 rednote.com(국제판)으로 302 넘긴다(실측) → 로그인 쿠키가
-    //    rednote.com 에 심긴다. xiaohongshu.com 만 보면 로그인을 마쳐도 영영 «로그인 전» 이라
-    //    창이 안 닫혔다(12/07 사용자 신고). 두 도메인 다 본다.
-    checkUrls: ['https://www.xiaohongshu.com', 'https://www.rednote.com'],
+    checkUrls: ['https://www.xiaohongshu.com'],
     cookieNames: ['web_session'],
+    // ⚠️ 2026-12 부터 xiaohongshu.com 은 rednote.com(국제판)으로 302 넘긴다(실측) → 쿠키가 rednote.com 에
+    //    심겨 위 checkUrls 로는 로그인을 마쳐도 영영 «로그인 전» 이라 창이 안 닫혔다(12/07 사용자 신고).
+    //    그런데 rednote.com 은 **손님에게도 web_session 을 준다**(실측) → 쿠키만으론 못 가린다.
+    //    그래서 로그인 창에서 «사이드바 [로그인] 버튼이 사라짐» 을 보고 로그인으로 확정하고,
+    //    그 순간의 web_session 값을 표식으로 저장한다. 이후엔 그 값이 살아 있을 때만 로그인으로 본다.
+    marker: {
+      url: 'https://www.rednote.com',
+      cookie: 'web_session',
+      domLoggedIn: "document.readyState==='complete' && !!document.querySelector('.side-bar, .side-bar-component') && !document.querySelector('.login-btn, .xhs-sidebar-login-link')",
+    },
     urlRe: /(^|\/\/)(www\.)?(xiaohongshu|rednote)\.com\/|xhslink\.com\//i,
     // 로그인은 비밀번호 칸 없는 팝업(QR·휴대폰 코드)이라 «폼 없음 = 로그인 화면 아님» 판정이 늘 틀린다 → 안내 막대 안 띄움.
     noBanner: true,
@@ -131,8 +138,34 @@ async function isLoggedIn(key) {
       const cookies = await ses.cookies.get({ url });
       if (cookies.some((c) => site.cookieNames.includes(c.name) && c.value)) return true;
     }
+    if (site.marker) {
+      const saved = readMarker(key);
+      if (saved && (await markerCookieValue(key)) === saved) return true;
+    }
   } catch (_) { /* 확인 실패는 '로그인 아님'으로 본다 */ }
   return false;
+}
+
+/* 로그인 표식(샤오홍슈 rednote.com 처럼 손님에게도 세션 쿠키를 주는 사이트용) */
+const markerPath = (key) => path.join(app.getPath('userData'), `login-marker-${key}.txt`);
+function readMarker(key) {
+  try { return fs.readFileSync(markerPath(key), 'utf8').trim(); } catch (_) { return ''; }
+}
+async function markerCookieValue(key) {
+  const m = getSite(key).marker;
+  const c = (await getSession(key).cookies.get({ url: m.url })).find((x) => x.name === m.cookie && x.value);
+  return c ? c.value : '';
+}
+/** 로그인 창 화면이 «로그인됨» 이면 지금 쿠키 값을 표식으로 저장하고 true. */
+async function confirmMarkerFromPage(key, win) {
+  const m = getSite(key).marker;
+  if (!m || win.isDestroyed()) return false;
+  const ok = await win.webContents.executeJavaScript(`(()=>{try{return !!(${m.domLoggedIn})}catch(e){return false}})()`).catch(() => false);
+  if (!ok) return false;
+  const v = await markerCookieValue(key);
+  if (!v) return false;
+  try { fs.writeFileSync(markerPath(key), v, 'utf8'); } catch (_) { return false; }
+  return true;
 }
 
 /** 세 사이트 상태를 한 번에 (UI 뱃지용) */
@@ -237,6 +270,7 @@ function openLogin(key) {
         timer = setInterval(async () => {
           if (done || win.isDestroyed()) return;
           if (Date.now() - openedAt >= MIN_VISIBLE_MS && await isLoggedIn(key)) { finish(); return; }
+          if (Date.now() - openedAt >= MIN_VISIBLE_MS && await confirmMarkerFromPage(key, win)) { finish(); return; }
 
           // ⚠️ 한 번만 검사하면 못 잡는다. 쓰레드는 **로그인 폼을 먼저 보여준 뒤**
           //    잠시 후 피드로 넘겨버린다(실측: 사용자 화면에 안내 막대가 아예 안 떴다
@@ -282,6 +316,7 @@ async function logout(key) {
   try {
     await getSession(key).clearStorageData();
     try { fs.unlinkSync(cookieFilePath(site.partition)); } catch (_) { /* 파일이 없으면 그만 */ }
+    try { fs.unlinkSync(markerPath(key)); } catch (_) { /* 표식이 없으면 그만 */ }
     return { ok: true };
   } catch (e) {
     return { ok: false, error: String(e.message || e) };
