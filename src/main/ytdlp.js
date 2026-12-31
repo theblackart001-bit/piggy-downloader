@@ -165,6 +165,8 @@ class YtDlpEngine {
     this.ytCooldown = null;
     /** 유튜브 다운로드는 한 번에 하나, 연속이면 5~12초 간격 */
     this.ytGate = yt.createYtGate();
+    /** 차례를 기다리는 유튜브 작업 id → {canceled}. 아직 프로세스가 없어 active 로는 취소할 수 없다. */
+    this.ytWaiting = new Map();
   }
 
   setYtCooldown(cd) { this.ytCooldown = cd; }
@@ -364,11 +366,15 @@ class YtDlpEngine {
     if (job && job.url) job.url = canonicalRednoteUrl(job.url);   // rednote.com → xiaohongshu.com
     // 유튜브: 한 번에 하나 + 연속이면 간격 + 제한 중이면 yt-dlp 를 부르지 않는다. (다른 사이트는 그대로)
     if (job && YT_HOST_RE.test(safeHost(job.url))) {
+      const ticket = { canceled: false };
+      this.ytWaiting.set(job.id, ticket);
+      const leave = () => { if (this.ytWaiting.get(job.id) === ticket) this.ytWaiting.delete(job.id); };
       return this.ytGate.run(() => {
+        leave();
         const cdErr = this._ytCooldownError(job.force);   // 줄 서 있던 동안 제한이 걸렸을 수 있다 → 차례가 왔을 때 본다
         if (cdErr) throw cdErr;
         return this._download(job, onProgress);
-      });
+      }, () => ticket.canceled).finally(leave);
     }
     return this._download(job, onProgress);
   }
@@ -615,15 +621,18 @@ class YtDlpEngine {
   }
 
   cancel(id) {
+    const ticket = this.ytWaiting.get(id);
+    if (ticket) ticket.canceled = true;
     const child = this.active.get(id);
-    if (!child) return false;
+    if (!child) return !!ticket;
     child.kill('SIGKILL');
     this.active.delete(id);
     return true;
   }
 
   cancelAll() {
-    for (const id of [...this.active.keys()]) this.cancel(id);
+    // 대기 중인 것부터 — 받는 중인 것을 먼저 죽이면 다음 차례가 시작돼 버린다.
+    for (const id of [...this.ytWaiting.keys(), ...this.active.keys()]) this.cancel(id);
   }
 
   _buildArgs(job, ffmpegDir) {

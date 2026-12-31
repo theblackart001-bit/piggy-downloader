@@ -80,6 +80,42 @@ ok(ytMessage('other', until) === null, '그 외는 null (기존 로직으로)');
   ok(r === '실패', '앞 작업이 실패해도 게이트는 그 오류를 돌려주고');
   ok((await g2.run(async () => 'ok')) === 'ok', '다음 작업은 막히지 않는다');
 
+  // 취소: 차례를 기다리는 유튜브 작업도 취소돼야 한다 (진짜 엔진으로, 받기만 가짜)
+  {
+    const mod = require('../src/main/ytdlp');
+    const Engine = mod.constructor;   // 모듈은 엔진 하나를 내보낸다
+    const makeEngine = () => {
+      const e = new Engine();
+      const slept = [];
+      e.ytGate = createYtGate({ sleep: async (ms) => { slept.push(ms); } });
+      const started = [];
+      e._download = (job) => new Promise((res) => {
+        started.push(job.id);
+        e.active.set(job.id, { kill: () => res({ ok: false, canceled: true }) });
+        if (!job.hang) setTimeout(() => { e.active.delete(job.id); res({ ok: true }); }, 5);
+      });
+      return { e, started, slept };
+    };
+    const url = 'https://www.youtube.com/watch?v=aaaaaaaaaaa';
+    const tick = () => new Promise((res) => setTimeout(res, 5));
+
+    const a = makeEngine();
+    const jobs = [1, 2, 3].map((id) => a.e.download({ id, url }));
+    ok(a.e.cancel(2) === true, '대기 중 취소가 접수된다');
+    const rs = await Promise.all(jobs);
+    ok(a.started.join() === '1,3' && rs[1].canceled === true, '대기 중 취소한 것은 받지 않고 나머지만 받는다');
+    ok(a.slept.length === 1, '취소된 것 때문에 간격을 쉬지 않는다');
+
+    const b = makeEngine();
+    const all = [1, 2, 3].map((id) => b.e.download({ id, url, hang: true }));
+    await tick();
+    b.e.cancelAll();
+    const rb = await Promise.all(all);
+    ok(b.started.join() === '1' && rb.every((x) => x.canceled), '전체 중단하면 대기 중인 것도 시작되지 않는다');
+    ok((await b.e.download({ id: 2, url })).ok === true, '취소한 것을 다시 받을 수 있다');
+    ok(b.e.ytWaiting.size === 0, '대기 목록이 남지 않는다');
+  }
+
   // 연결 검사: 엔진·메인이 실제로 쓰는가
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'ytdlp.js'), 'utf8');
   const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');

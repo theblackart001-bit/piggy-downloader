@@ -77,7 +77,8 @@ function createYtGate({ sleep = (ms) => new Promise((r) => setTimeout(r, ms)), r
   let tail = Promise.resolve();
   let pending = 0;
   return {
-    async run(fn) {
+    /** isCanceled: 줄 서 있는 동안 취소됐는지 — 취소된 것은 간격도 쉬지 않고 바로 건너뛴다. */
+    async run(fn, isCanceled = () => false) {
       const hadPrev = pending > 0;       // 앞에 줄 선 유튜브 작업이 있을 때만 간격
       pending++;
       const prev = tail;
@@ -85,7 +86,9 @@ function createYtGate({ sleep = (ms) => new Promise((r) => setTimeout(r, ms)), r
       tail = new Promise((r) => { release = r; });
       try {
         await prev;
+        if (isCanceled()) return { ok: false, canceled: true };
         if (hadPrev) await sleep(GAP_MIN_MS + Math.floor(rand() * (GAP_MAX_MS - GAP_MIN_MS)));
+        if (isCanceled()) return { ok: false, canceled: true };   // 간격을 쉬는 사이 취소됨
         return await fn();
       } finally {
         pending--;
