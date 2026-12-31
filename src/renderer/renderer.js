@@ -474,14 +474,18 @@ async function fetchInfo() {
   showFetchStatus('loading', '정보를 불러오는 중... (쇼츠·긴 영상은 시간이 걸립니다)');
   setStatus('정보 조회 중...');
 
-  const res = await window.piggy.getInfo(url, token);
+  // 직전에 «유튜브 제한 중» 안내를 받았다면 이번 조회는 사용자가 «그래도 시도» 한 것으로 본다
+  const force = state.ytForceNext === url;
+  state.ytForceNext = null;
+  const res = await window.piggy.getInfo(url, token, force);
   if (state.fetchToken !== token) return; // 취소됐거나 더 새로운 요청이 있다
   state.fetchToken = null;
   els.fetch.disabled = false;
   els.fetchCancel?.classList.add('hidden');
 
   if (!res.ok) {
-    showFetchStatus('error', `불러오기 실패: ${res.error}`);
+    if (res.cooldown) state.ytForceNext = url;   // 같은 링크로 다시 누르면 «그래도 지금 시도»
+    showFetchStatus('error', `불러오기 실패: ${res.error}${res.cooldown ? ' (같은 링크로 [불러오기]를 다시 누르면 그래도 지금 시도합니다)' : ''}`);
     setStatus('실패');
     return;
   }
@@ -567,6 +571,11 @@ function buildQueueItem(id, info, job) {
   node.querySelector('.q-open').addEventListener('click', () => window.piggy.openPath(job.outputDir));
   node.querySelector('.q-retry').addEventListener('click', () => {
     const it = state.items.get(id);
+    // 유튜브 제한 중 실패였다면 그냥 재시도하지 않고 한 번 묻는다 — 제한 중 재요청이 제한을 늘린다.
+    if (it.cooldown && !window.confirm('유튜브가 요청을 제한한 상태입니다. 지금 다시 시도하면 제한이 길어질 수 있습니다.\n\n그래도 지금 시도할까요?')) return;
+    const force = !!it.cooldown;
+    it.cooldown = false;
+    it.job = { ...it.job, force };
     setItemState(id, 'starting');
     node.querySelector('.q-retry').classList.add('hidden');
     startJob(id, it.job);
@@ -648,6 +657,7 @@ function subscribeProgress() {
         break;
       case 'error':
         setItemState(data.id, 'error');
+        it.cooldown = !!data.cooldown;   // ↻ 가 «그래도 지금 시도» 를 묻게
         el.querySelector('.q-stage').textContent = `⚠ ${data.error || '실패'}`;
         el.querySelector('.q-cancel').classList.add('hidden');
         el.querySelector('.q-retry').classList.remove('hidden');

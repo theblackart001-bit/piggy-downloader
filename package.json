@@ -16,6 +16,7 @@
     "dist:win": "electron-builder --win",
     "dist:mac": "electron-builder --mac",
     "publish:win": "electron-builder --win --publish always",
+    "test": "node scripts/test-instagram-title.js && node scripts/test-yt-errors.js",
     "pdfs": "electron scripts/make-pdfs.js",
     "package": "node scripts/make-dist-package.js",
     "postinstall": "node scripts/download-binaries.js"

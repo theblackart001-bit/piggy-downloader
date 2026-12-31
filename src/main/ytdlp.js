@@ -8,6 +8,7 @@ const resolvers = require('./resolvers');
 const threads = require('./threads');
 const douyin = require('./douyin');
 const { safeName, captionTitle, 인스타이름, 겹치지않게 } = require('./filename');
+const yt = require('./yterrors');
 
 /**
  * 🔑 로그인이 필요한 콘텐츠용 쿠키 인자.
@@ -160,6 +161,38 @@ class YtDlpEngine {
     /** 정보 조회 중인 프로세스 — '불러오는 중' 에서 취소할 수 있게 따로 추적한다. */
     this.infoProcs = new Map();
     this.infoCanceled = new Set();
+    /** 유튜브 요청제한 쿨다운(main 이 userData 파일로 연결) — 없으면 쿨다운 기능만 꺼진다 */
+    this.ytCooldown = null;
+    /** 유튜브 다운로드는 한 번에 하나, 연속이면 5~12초 간격 */
+    this.ytGate = yt.createYtGate();
+  }
+
+  setYtCooldown(cd) { this.ytCooldown = cd; }
+  /** 쿨다운 끝 시각(ms), 없으면 0 */
+  ytCooldownUntil() { return this.ytCooldown ? this.ytCooldown.until() : 0; }
+  clearYtCooldown() { if (this.ytCooldown) this.ytCooldown.clear(); }
+
+  /** 쿨다운 중이면 yt-dlp 를 부르지 않고 바로 던질 오류. 사용자가 «그래도 시도» 하면(force) 통과. */
+  _ytCooldownError(force) {
+    const until = force ? 0 : this.ytCooldownUntil();
+    if (!until) return null;
+    return this._ytError(yt.ytMessage('rate_limit', until), 'rate_limit');
+  }
+
+  _ytError(message, kind) {
+    return Object.assign(new Error(message), { ytKind: kind, ytCooldown: yt.BLOCK_KINDS.has(kind) });
+  }
+
+  /** 유튜브 stderr → 분류·(제한이면) 쿨다운 시작·친절한 Error. 유튜브 오류가 아니면 null. */
+  _ytFromStderr(stderr) {
+    if (!/\[youtube[:\]]/i.test(String(stderr || ''))) return null;
+    const kind = yt.classifyYtError(stderr);
+    if (kind === 'other') return null;
+    let until = 0;
+    if (yt.BLOCK_KINDS.has(kind)) {
+      until = this.ytCooldownUntil() || (this.ytCooldown ? this.ytCooldown.start() : Date.now() + yt.COOLDOWN_MS);
+    }
+    return this._ytError(yt.ytMessage(kind, until), kind);
   }
 
   /** 공통 spawn — JSON/텍스트 stdout 을 모아서 반환 */
@@ -249,6 +282,12 @@ class YtDlpEngine {
     // 쇼츠·youtu.be 공유 링크는 표준 watch 주소로 바꿔서 물어본다(리다이렉트 한 번을 아낀다).
     const target = canonicalYoutubeUrl(url);
     const token = opts.token || null;
+    const isYt = YT_HOST_RE.test(safeHost(target));
+    if (isYt) {
+      // 제한 중이면 yt-dlp 를 부르지 않는다 — 제한 중 재요청이 제한을 늘린다.
+      const cdErr = this._ytCooldownError(opts.force);
+      if (cdErr) throw cdErr;
+    }
     const baseArgs = (extra = []) => [
       '-J',
       '--no-warnings',
@@ -265,6 +304,9 @@ class YtDlpEngine {
       return withCaptionTitle(JSON.parse(stdout), url);
     } catch (err) {
       if (err.canceled || (token && this.infoCanceled.has(token))) throw err;
+      // 유튜브가 요청제한·봇확인을 낸 것이면 쿨다운을 걸고 «다른 클라이언트 재시도» 없이 바로 끝낸다.
+      const ytErr = isYt ? this._ytFromStderr(err.message) : null;
+      if (ytErr) throw ytErr;
       /* 🔁 **막혔을 때 우회** (사장님 지시 2026-09-19 — SB 의 «받는 경로» 를 옮긴 것).
        *   페북·틱톡·X 는 yt-dlp 가 «대체로» 되지만 지역·로그인 벽에 걸리는 일이 있다.
        *   그때 빈손으로 돌려주는 대신 snapsave 로 **한 번 더** 묻는다.
@@ -286,11 +328,16 @@ class YtDlpEngine {
       }
       // 유튜브는 특정 플레이어 클라이언트에서만 막히는 일이 잦다(쇼츠에서 자주 났다).
       // 기본 클라이언트가 실패하면 다른 클라이언트로 딱 한 번 더 물어본다.
-      if (!YT_HOST_RE.test(safeHost(target))) throw err;
-      const { stdout } = await this._run(
-        baseArgs(['--extractor-args', 'youtube:player_client=tv,web_safari,android']),
-        { token },
-      );
+      if (!isYt) throw err;
+      let stdout;
+      try {
+        ({ stdout } = await this._run(
+          baseArgs(['--extractor-args', 'youtube:player_client=tv,web_safari,android']),
+          { token },
+        ));
+      } catch (err2) {
+        throw (err2.canceled ? err2 : (this._ytFromStderr(err2.message) || err2));
+      }
       return withCaptionTitle(JSON.parse(stdout), url);
     } finally {
       if (token) {
@@ -315,6 +362,18 @@ class YtDlpEngine {
    */
   async download(job, onProgress) {
     if (job && job.url) job.url = canonicalRednoteUrl(job.url);   // rednote.com → xiaohongshu.com
+    // 유튜브: 한 번에 하나 + 연속이면 간격 + 제한 중이면 yt-dlp 를 부르지 않는다. (다른 사이트는 그대로)
+    if (job && YT_HOST_RE.test(safeHost(job.url))) {
+      return this.ytGate.run(() => {
+        const cdErr = this._ytCooldownError(job.force);   // 줄 서 있던 동안 제한이 걸렸을 수 있다 → 차례가 왔을 때 본다
+        if (cdErr) throw cdErr;
+        return this._download(job, onProgress);
+      });
+    }
+    return this._download(job, onProgress);
+  }
+
+  async _download(job, onProgress) {
     // 🧵 Threads: 숨긴 창으로 글을 열어 실제 mp4/이미지 주소를 잡아낸 뒤 **전부** 받는다.
     //   유튜브처럼 주소만 주면 되도록, 한 글에 영상·사진이 여럿이어도 모두 저장한다.
     if (threads.shouldHandle(job.url)) {
@@ -476,7 +535,7 @@ class YtDlpEngine {
         this.active.delete(job.id);
         if (code === 0) resolve({ ok: true, file: finalFile });
         else if (child.killed) resolve({ ok: false, canceled: true });
-        else reject(new Error(this._friendlyError(stderr, code)));
+        else reject(this._ytFromStderr(stderr) || new Error(this._friendlyError(stderr, code)));
       });
     });
   }
@@ -491,6 +550,10 @@ class YtDlpEngine {
    */
   async downloadAudioOnly(url, outDir, onProgress) {
     url = canonicalRednoteUrl(url);   // rednote.com → xiaohongshu.com
+    if (YT_HOST_RE.test(safeHost(url))) {
+      const cdErr = this._ytCooldownError(false);
+      if (cdErr) throw cdErr;
+    }
     // 늘 막히는 곳(인스타): 직접 미디어 URL로 먼저 해석
     /* ⚠️ 여기는 **폴백을 넣지 않았다** — 자막 미리보기는 실패해도 손해가 작고(영상은 따로 받는다),
          이 함수는 아래에서 직접 spawn 하는 다른 구조라 같은 폴백을 붙이면 위험이 이득보다 크다.
@@ -546,7 +609,7 @@ class YtDlpEngine {
         this.active.delete(id);
         if (code === 0 && finalFile) resolve(finalFile);
         else if (child.killed) reject(new Error('취소됨'));
-        else reject(new Error(this._friendlyError(stderr, code)));
+        else reject(this._ytFromStderr(stderr) || new Error(this._friendlyError(stderr, code)));
       });
     });
   }

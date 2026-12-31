@@ -12,11 +12,15 @@ const ytdlpUpdater = require('./ytdlp-updater');
 const history = require('./history');
 const threads = require('./threads');
 const sitelogin = require('./sitelogin');
+const { createCooldown } = require('./yterrors');
 
 const IS_DEV = process.argv.includes('--dev');
 const SETTINGS_PATH = path.join(app.getPath('userData'), 'settings.json');
 
 let mainWindow = null;
+
+// 유튜브 요청제한 쿨다운 — 끝 시각을 userData 에 저장해 앱을 다시 켜도 유지한다.
+engine.setYtCooldown(createCooldown({ file: path.join(app.getPath('userData'), 'yt-cooldown.json') }));
 
 /* ---------- 설정 저장/로드 ---------- */
 function loadSettings() {
@@ -229,9 +233,9 @@ async function cookiesForUrl(url) {
   try { return await sitelogin.cookiesForUrl(url); } catch (_) { return null; }
 }
 
-ipcMain.handle('info:get', async (_e, url, token) => {
+ipcMain.handle('info:get', async (_e, url, token, force) => {
   try {
-    const info = await engine.getInfo(url, { cookies: await cookiesForUrl(url), token });
+    const info = await engine.getInfo(url, { cookies: await cookiesForUrl(url), token, force: !!force });
     const picked = pickInfo(info);
     // 🖼 http·xhscdn 썸네일은 렌더러가 못 그린다 → 메인에서 받아 data URL 로 심는다(샤오홍슈 대응).
     if (picked.thumbnail && (picked.thumbnail.startsWith('http://') || /xhscdn\.com/i.test(picked.thumbnail))) {
@@ -241,7 +245,7 @@ ipcMain.handle('info:get', async (_e, url, token) => {
     return { ok: true, info: picked };
   } catch (err) {
     if (err && err.canceled) return { ok: false, canceled: true, error: '취소됨' };
-    return { ok: false, error: String(err.message || err) };
+    return { ok: false, error: String(err.message || err), cooldown: !!err.ytCooldown };
   }
 });
 
@@ -291,7 +295,8 @@ ipcMain.handle('download:start', async (e, job) => {
     send({ type: 'done', outputDir: job.outputDir, file: res.file, warning: res.warning || null });
     return { ok: true };
   } catch (err) {
-    send({ type: 'error', error: String(err.message || err) });
+    // cooldown: 유튜브 요청제한 → 화면이 ↻ 에서 «그래도 지금 시도» 를 물을 수 있게 알린다
+    send({ type: 'error', error: String(err.message || err), cooldown: !!err.ytCooldown });
     return { ok: false, error: String(err.message || err) };
   }
 });

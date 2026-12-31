@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('piggy', {
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
-  getInfo: (url, token) => ipcRenderer.invoke('info:get', url, token),
+  getInfo: (url, token, force) => ipcRenderer.invoke('info:get', url, token, !!force),
   cancelInfo: (token) => ipcRenderer.invoke('info:cancel', token),
   startDownload: (job) => ipcRenderer.invoke('download:start', job),
   cancelDownload: (id) => ipcRenderer.invoke('download:cancel', id),
